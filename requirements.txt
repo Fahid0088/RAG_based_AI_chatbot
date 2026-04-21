@@ -6,6 +6,7 @@ uvicorn
 ollama
 
 # Speech to Text
+moonshine-voice
 openai-whisper
 sounddevice
 scipy
@@ -20,3 +21,6 @@ soundfile
 # PyTorch with CUDA for GPU
 torch
 torchaudio
+
+# Vector DB for Phase 8 RAG
+chromadb
