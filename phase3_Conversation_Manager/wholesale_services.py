@@ -373,6 +373,22 @@ class WholesaleCRMStore:
             )
         return result.rowcount > 0
 
+    def update_order_phone(self, order_id: str, phone: str) -> bool:
+        with self._connect() as connection:
+            result = connection.execute(
+                "UPDATE orders SET phone = ? WHERE order_id = ?",
+                (phone, order_id),
+            )
+        return result.rowcount > 0
+
+    def update_order_address(self, order_id: str, address: str) -> bool:
+        with self._connect() as connection:
+            result = connection.execute(
+                "UPDATE orders SET shipping_address = ? WHERE order_id = ?",
+                (address, order_id),
+            )
+        return result.rowcount > 0
+
     def record_notification(
         self,
         *,

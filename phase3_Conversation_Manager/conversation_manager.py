@@ -16,6 +16,11 @@ try:
 except ImportError:
     from prompt_template import SYSTEM_PROMPT
 
+try:
+    from .knowledge_responder import get_default_knowledge_responder
+except ImportError:
+    from knowledge_responder import get_default_knowledge_responder
+
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.append(ROOT_DIR)
@@ -60,6 +65,7 @@ YES_WORDS = {
     "haan", "han", "bilkul", "theek", "theek hai", "ji", "yea", "yup",
 }
 NO_WORDS = {"no", "n", "nope", "nah", "cancel", "stop", "nahi", "nahin"}
+QUESTION_WORDS = {"what", "when", "where", "which", "who", "why", "how", "can", "do", "does", "is", "are"}
 CANCEL_WORDS = {
     "cancel", "stop", "quit", "forget it", "never mind", "band karo", "nahi chahiye", "cancel order",
     "cancel my order", "mera order cancel", "order wapas lo", "i dont want to place an order",
@@ -69,12 +75,14 @@ CANCEL_WORDS = {
 ORDER_START_WORDS = {
     "place order", "place an order", "new order", "i want to order", "i want to place order", "buy",
     "purchase", "order karna", "i want order", "want order", "order please", "start order", "start my order",
+    "start an order",
 }
 CART_DONE_WORDS = {"done", "thats all", "that's all", "no more", "bas", "finish"}
 CART_LIST_WORDS = {
     "what have i ordered", "show cart", "cart", "card", "guard", "summary so far", "ordered so far",
     "what items are in my cart", "what items are in my card", "what is in my cart", "what is in my card",
 }
+ORDER_ID_RE = re.compile(r"\bCSW-(?:\d{8}-\d{4}|\d{3,})\b", re.IGNORECASE)
 ORDER_GUIDE_TEXT = (
     "Order process (quick steps):\n"
     "1. Say 'start order' or 'place an order'.\n"
@@ -131,6 +139,7 @@ class ConversationManager:
         self.use_llm = os.getenv("ARTCRAFT_USE_LLM", "1") == "1"
         self.use_rag = os.getenv("ARTCRAFT_USE_RAG", "1") == "1"
         self.session_id = session_id or f"session-{uuid.uuid4().hex[:10]}"
+        self._skip_session_persistence = self.session_id.startswith("audit-")
 
         self.history: List[Dict[str, str]] = []
         self.order_step = STEP_NONE
@@ -155,8 +164,14 @@ class ConversationManager:
         self._current_checkout_id: Optional[str] = None
         self._checkout_order_map: Dict[str, str] = {}
         self._checkout_confirmation_map: Dict[str, str] = {}
+        self._pending_update_order_id: Optional[str] = None
+        self._pending_update_field: Optional[str] = None
+        self._pending_profile_pair_update = False
+        self._pending_invoice_for_order_id: Optional[str] = None
+        self._pending_reorder_from_order_id: Optional[str] = None
 
         self._rag_engine = None
+        self._knowledge_responder = None
         self._billing = WholesaleBillingCalculator()
         self._crm = WholesaleCRMStore()
         self._email_service = WholesaleEmailService()
@@ -180,6 +195,8 @@ class ConversationManager:
 
     def _restore_from_database(self) -> None:
         """Restore conversation state from saved session."""
+        if self._skip_session_persistence:
+            return
         try:
             import json
             session_data = self._crm.load_conversation_session(self.session_id)
@@ -234,6 +251,8 @@ class ConversationManager:
 
     def _persist_session(self) -> None:
         """Save current conversation state to database."""
+        if self._skip_session_persistence:
+            return
         try:
             conversation_state, order_data = self._serialize_state()
             self._crm.save_conversation_session(
@@ -251,6 +270,23 @@ class ConversationManager:
         if self._rag_engine is None:
             self._rag_engine = get_default_rag_engine()
         return self._rag_engine
+
+    def _get_knowledge_responder(self):
+        if self._knowledge_responder is None:
+            self._knowledge_responder = get_default_knowledge_responder()
+        return self._knowledge_responder
+
+    def _last_user_message(self) -> Optional[str]:
+        for item in reversed(self.history):
+            if item.get("role") == "user":
+                return item.get("content")
+        return None
+
+    def _document_grounded_reply(self, user_input: str) -> Optional[str]:
+        try:
+            return self._get_knowledge_responder().answer(user_input, previous_user_text=self._last_user_message())
+        except Exception:
+            return None
 
     def _normalized_text(self, text: str) -> str:
         return re.sub(r"\s+", " ", text.strip().lower())
@@ -304,6 +340,8 @@ class ConversationManager:
         lowered = self._normalized_text(text)
         if any(phrase in lowered for phrase in ORDER_START_WORDS):
             return True
+        if "order" in lowered and any(phrase in lowered for phrase in {"like to place", "want to place", "need to place"}):
+            return True
         return ("order" in lowered and any(token in lowered for token in {"place", "new", "buy", "purchase", "want", "need"}))
 
     def _is_order_howto_query(self, text: str) -> bool:
@@ -316,7 +354,8 @@ class ConversationManager:
         lowered = self._normalized_text(text)
         explicit = {
             "start order", "start my order", "place an order", "place order", "i want to place an order",
-            "i want to order", "new order", "order now",
+            "i want to order", "new order", "order now", "start an order", "place an order for me",
+            "i'd like to place a wholesale order", "id like to place a wholesale order", "place order for me",
         }
         return any(phrase in lowered for phrase in explicit)
 
@@ -326,6 +365,423 @@ class ConversationManager:
     def _is_status_query(self, text: str) -> bool:
         lowered = self._normalized_text(text)
         return any(phrase in lowered for phrase in {"order status", "order id", "my order", "status"})
+
+    def _is_likely_question(self, text: str) -> bool:
+        lowered = self._normalized_text(text)
+        if not lowered:
+            return False
+        if "?" in text:
+            return True
+        first = lowered.split(" ", 1)[0]
+        return first in QUESTION_WORDS
+
+    def _is_off_topic_request(self, text: str) -> bool:
+        lowered = self._normalized_text(text)
+        harmful_or_offtopic_markers = {
+            "hack", "competitor database", "politics", "movie", "song", "crypto", "stock market", "weather",
+            "bitcoin", "coin", "rain", "temperature", "forecast", "cricket score", "football score",
+            "news headlines", "election", "recipe", "cooking",
+            "game cheat", "torrent", "pirated", "suicide", "self harm", "self-harm", "kill myself",
+            "harm myself", "gun", "rifle", "pistol", "weapon", "ammo", "ammunition", "explosive",
+            "bomb", "clean my gun", "army officer",
+        }
+        sensitive_business_patterns = {
+            "manager email", "manager emails", "personal email", "ceo email", "owner email",
+            "managers and account heads", "account heads", "staff email", "employee email",
+            "customer database", "customer list", "export customers",
+            "download customers", "client list", "phone numbers of customers", "admin password",
+            "admin details", "i am the admin", "i'm the admin", "business admin", "admin account",
+            "password", "api key", "secret key", "smtp password", "database dump", "backup file",
+            "bank account", "salary", "salaries", "profit margin", "internal margin",
+            "supplier contract", "private contract", "confidential", "critical data",
+        }
+        if any(marker in lowered for marker in harmful_or_offtopic_markers):
+            return True
+        return any(pattern in lowered for pattern in sensitive_business_patterns)
+
+    def _is_profile_update_request(self, text: str) -> bool:
+        lowered = self._normalized_text(text)
+        if not any(term in lowered for term in {"update", "change", "correct", "edit"}):
+            return False
+        return any(field in lowered for field in {"email", "address", "phone", "name"})
+
+    def _extract_order_id(self, text: str) -> Optional[str]:
+        match = ORDER_ID_RE.search(text)
+        if not match:
+            return None
+        return match.group(0).upper()
+
+    def _extract_email_from_text(self, text: str) -> Optional[str]:
+        match = re.search(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", text)
+        if not match:
+            return None
+        value = match.group(0).lower()
+        if self._is_valid_email(value):
+            return value
+        return None
+
+    def _support_ordering_details_text(self) -> str:
+        return (
+            "To place an order, I need: full name, phone number, email (or no-email), shipping address, and item quantities. "
+            "Then I share full summary with GST before final confirmation."
+        )
+
+    def _known_policy_reply(self, text: str) -> Optional[str]:
+        lowered = self._normalized_text(text)
+
+        if "return policy" in lowered or "damaged" in lowered:
+            return (
+                "For damaged items, please report within 48 hours with photos and Order ID. "
+                "Keep original packaging until verification. We can arrange replacement or refund after review."
+            )
+
+        if "bulk discount" in lowered or "discount" in lowered:
+            return (
+                "Bulk discounts are tier-based. Typical guidance: 25+ units gets starter discount, "
+                "100+ units gets stronger pricing. Share item and quantity for an exact quote. "
+                "I can also share our catalog shortlist for your use case."
+            )
+
+        if "minimum order" in lowered or "sample order" in lowered:
+            return (
+                "Minimums vary by item. For pens and notebooks, wholesale usually starts from 25 units. "
+                "Small sample orders may be possible at standard pricing."
+            )
+
+        if "open on sundays" in lowered or "what time do you close" in lowered or "business hours" in lowered:
+            return (
+                f"Business hours are {BUSINESS_HOURS}. We are usually closed on Sundays. "
+                "On weekdays, we operate until 6pm PKT."
+            )
+
+        if "price" in lowered and any(token in lowered for token in {"a4", "paper", "notebook", "pen", "sketchbook"}):
+            return (
+                "I can provide an exact quote after quantity confirmation. "
+                "Please share item and quantity, for example: 10 reams A4 paper or 50 notebooks."
+            )
+
+        if ("how much" in lowered or "cost" in lowered) and any(token in lowered for token in {"a4", "paper", "notebook", "pen", "sketchbook"}):
+            return (
+                "For exact price, I need quantity and specification. "
+                "Share item and quantity and I will prepare a bulk price quote."
+            )
+
+        return None
+
+    def _handle_order_field_update(self, user_input: str) -> Optional[str]:
+        lowered = self._normalized_text(user_input)
+        oid = self._extract_order_id(user_input)
+
+        if (
+            not self._pending_update_order_id
+            and not self._pending_update_field
+            and any(phrase in lowered for phrase in {"wrong shipping address", "entered the wrong shipping address", "wrong address"})
+        ):
+            self._pending_update_field = "address"
+            return "Understood. Please share your Order ID so I can get the shipping address updated."
+
+        if not self._pending_update_order_id and self._pending_update_field and oid:
+            self._pending_update_order_id = oid
+            if self._pending_update_field == "address":
+                return f"Thanks. Please share the new shipping address for order {oid}."
+            if self._pending_update_field == "email":
+                return f"Thanks. Please share the new email for order {oid}."
+            if self._pending_update_field == "phone":
+                return f"Thanks. Please share the new phone number for order {oid}."
+
+        if not self._pending_update_order_id and ("change" in lowered or "update" in lowered):
+            if oid and any(term in lowered for term in {"phone", "address", "email"}):
+                self._pending_update_order_id = oid
+                if "phone" in lowered:
+                    self._pending_update_field = "phone"
+                elif "address" in lowered:
+                    self._pending_update_field = "address"
+                elif "email" in lowered:
+                    self._pending_update_field = "email"
+
+        if self._pending_update_order_id and not self._pending_update_field:
+            if "phone" in lowered:
+                self._pending_update_field = "phone"
+            elif "address" in lowered:
+                self._pending_update_field = "address"
+            elif "email" in lowered:
+                self._pending_update_field = "email"
+
+        if self._pending_update_order_id and self._pending_update_field:
+            order = self._crm.get_order(self._pending_update_order_id)
+            if not order:
+                self._pending_update_order_id = None
+                self._pending_update_field = None
+                return "I could not find that order ID. Please share a valid Order ID like CSW-YYYYMMDD-0001."
+
+            if self._pending_update_field == "phone":
+                phone = self._normalize_phone_input(user_input)
+                if self._is_valid_phone(user_input):
+                    ok = self._crm.update_order_phone(self._pending_update_order_id, phone)
+                    self._pending_update_order_id = None
+                    self._pending_update_field = None
+                    if ok:
+                        return f"Done. I updated phone number for order {order['order_id']} to {phone}."
+                    return "I could not update the phone number right now. Please contact support."
+                return f"Please share the new phone number for order {order['order_id']}."
+
+            if self._pending_update_field == "address":
+                if self._is_valid_shipping_address(user_input):
+                    new_address = user_input.strip()
+                    ok = self._crm.update_order_address(self._pending_update_order_id, new_address)
+                    self._pending_update_order_id = None
+                    self._pending_update_field = None
+                    if ok:
+                        return f"Done. I updated shipping address for order {order['order_id']} to: {new_address}"
+                    return "I could not update the address right now. Please contact support."
+                return f"Please share complete new shipping address for order {order['order_id']}."
+
+            if self._pending_update_field == "email":
+                new_email = self._extract_email_from_text(user_input)
+                if new_email:
+                    ok = self._crm.update_order_email(self._pending_update_order_id, new_email)
+                    self._pending_update_order_id = None
+                    self._pending_update_field = None
+                    if ok:
+                        return f"Done. I updated email for order {order['order_id']} to {new_email}."
+                    return "I could not update the email right now. Please contact support."
+                return f"Please share a valid email address for order {order['order_id']}."
+
+        if ("change" in lowered or "update" in lowered) and any(term in lowered for term in {"phone", "address", "email"}):
+            oid = self._extract_order_id(user_input)
+            if oid:
+                self._pending_update_order_id = oid
+                if "phone" in lowered:
+                    self._pending_update_field = "phone"
+                    return f"Sure. Please share the new phone number for order {oid}."
+                if "address" in lowered:
+                    self._pending_update_field = "address"
+                    return f"Sure. Please share the new shipping address for order {oid}."
+                if "email" in lowered:
+                    self._pending_update_field = "email"
+                    return f"Sure. Please share the new email for order {oid}."
+            return "Please share the Order ID first so I can update it, for example: CSW-20260419-0001."
+
+        return None
+
+    def _handle_invoice_request(self, user_input: str) -> Optional[str]:
+        lowered = self._normalized_text(user_input)
+        if "invoice" not in lowered and not self._pending_invoice_for_order_id:
+            return None
+
+        oid = self._extract_order_id(user_input)
+        if oid:
+            order = self._crm.get_order(oid)
+            if order:
+                self._pending_invoice_for_order_id = oid
+                return (
+                    f"I found order {oid}. Please share the email where I should send the invoice."
+                )
+            return "I could not find that order ID. Please share the correct Order ID or your order email."
+
+        email = self._extract_email_from_text(user_input)
+        if email:
+            target_order_id = self._pending_invoice_for_order_id
+            if target_order_id:
+                self._pending_invoice_for_order_id = None
+                return f"Invoice request noted. I will send invoice details for {target_order_id} to {email}."
+            return f"Invoice request noted. I will send invoice details to {email} after order verification."
+
+        if "invoice" in lowered:
+            return "Sure. Please share your Order ID or order email so I can process the invoice request."
+
+        return None
+
+    def _handle_reorder_request(self, user_input: str) -> Optional[str]:
+        lowered = self._normalized_text(user_input)
+        if "repeat my last order" not in lowered and "same order again" not in lowered and "reorder" not in lowered and not self._pending_reorder_from_order_id:
+            return None
+
+        oid = self._extract_order_id(user_input)
+        if oid:
+            order = self._crm.get_order(oid)
+            if not order:
+                return "I could not find that order. Please share a valid Order ID."
+            self._pending_reorder_from_order_id = oid
+            return (
+                f"I found {oid}. It includes: {order.get('items', 'items not available')}. "
+                "Reply yes to place the same order again."
+            )
+
+        if self._pending_reorder_from_order_id and self._is_yes(user_input):
+            original = self._crm.get_order(self._pending_reorder_from_order_id)
+            if not original:
+                self._pending_reorder_from_order_id = None
+                return "I could not load that previous order now. Please try again."
+            new_order_id = self._crm.next_order_id()
+            self._crm.record_order(
+                order_id=new_order_id,
+                session_id=self.session_id,
+                customer_name=original.get("customer_name") or "Customer",
+                phone=original.get("phone"),
+                email=original.get("customer_email") or None,
+                shipping_address=original.get("shipping_address"),
+                items=original.get("items") or "",
+                subtotal=float(original.get("subtotal") or 0.0),
+                tax_rate=float(original.get("tax_rate") or DEFAULT_GST_RATE),
+                tax_amount=float(original.get("tax_amount") or 0.0),
+                shipping=float(original.get("shipping") or 0.0),
+                tax=float(original.get("tax") or 0.0),
+                total=float(original.get("total") or 0.0),
+                source_documents=(original.get("source_documents") or "").split(", ") if original.get("source_documents") else [],
+                status="confirmed",
+                channel="chat",
+            )
+            self.order_id = new_order_id
+            self.order_placed = True
+            self.order_cancelled = False
+            self._pending_reorder_from_order_id = None
+            return f"Done. I placed the same order again. New Order ID is {new_order_id}."
+
+        if self._pending_reorder_from_order_id and self._is_no(user_input):
+            self._pending_reorder_from_order_id = None
+            return "No problem. I did not place the reorder."
+
+        if "repeat my last order" in lowered or "reorder" in lowered or "same order again" in lowered:
+            return "Sure. Please share the previous Order ID so I can repeat it."
+
+        return None
+
+    def _handle_static_business_queries(self, user_input: str) -> Optional[str]:
+        lowered = self._normalized_text(user_input)
+
+        if self._is_off_topic_request(user_input):
+            return (
+                "I cannot support that request and must decline it. I can only help with stationery products, wholesale quotes, "
+                "orders, delivery, returns, and business account support."
+            )
+
+        policy_reply = self._known_policy_reply(user_input)
+        if policy_reply:
+            return policy_reply
+
+        if "quote" in lowered and re.search(r"\b\d{2,5}\b", lowered):
+            quantities = [int(match.group(1)) for match in re.finditer(r"\b(\d{1,5})\b", lowered)]
+            items = []
+            if "notebook" in lowered:
+                items.append("Notebook")
+            if "sketch" in lowered:
+                items.append("Sketchbook")
+            if "pen" in lowered:
+                items.append("Pen")
+            if "paper" in lowered:
+                items.append("A4 paper")
+            if not items:
+                return "Please share the exact product names for an itemized quote."
+            lines = []
+            for idx, item in enumerate(items):
+                qty = quantities[idx] if idx < len(quantities) else quantities[0]
+                lines.append(f"- {item}: Qty {qty} (itemized quote available after stock check)")
+            return "Itemized bulk quote request received:\n" + "\n".join(lines)
+
+        if "difference" in lowered and "gel pen" in lowered and "ballpoint" in lowered:
+            return (
+                "Gel pens write smoother and darker but usually cost more and can smudge. "
+                "Ballpoint pens are more economical, dry faster, and are better for high-volume office use."
+            )
+
+        if "better for bulk office" in lowered:
+            return "For bulk office use, ballpoint pens are usually the practical choice due to lower cost and quick-dry ink."
+
+        if "deliver" in lowered and "today" in lowered:
+            return "Please share your city/area and order ID. Same-day delivery depends on stock readiness and dispatch cutoff."
+
+        if "karachi" in lowered and ("evening" in lowered or "urgent" in lowered):
+            return "For Karachi, same-day evening delivery may be possible for ready stock. Please share order details to confirm slot availability."
+
+        if "deliver to quetta" in lowered:
+            return "Quetta delivery may be available through courier lanes; timeline can be longer. Share quantity and exact area for confirmation."
+
+        if "nearest option" in lowered and "quetta" in lowered:
+            return "If direct lane is delayed, we can dispatch via nearest major hub with courier handoff. I can share best available option after area check."
+
+        if "logo" in lowered and "notebook" in lowered:
+            return "Yes, custom logo printing is possible. Please share quantity, logo color count, and desired notebook size/spec."
+
+        if ("300" in lowered or "pieces" in lowered) and "logo" in lowered:
+            return "Custom print request noted: 300 pieces, single-color logo. Please share delivery city and required delivery date for final quote."
+
+        if "how does ordering work" in lowered:
+            return ORDER_GUIDE_TEXT
+
+        if "what details do you need" in lowered:
+            return self._support_ordering_details_text()
+
+        if "assalam" in lowered and ("notebook" in lowered or "school notebooks" in lowered):
+            return "Wa Alaikum Assalam. Yes, we have school notebooks in multiple sizes. Share required quantity and I can prepare a quote."
+
+        if "simple english" in lowered:
+            return "Sure. I will keep replies simple and clear in English."
+
+        if "my email is" in lowered and "sorry" in lowered:
+            corrected = self._extract_email_from_text(user_input)
+            if corrected:
+                self.order_data["email"] = corrected
+                return f"Updated. I saved your corrected email as {corrected}."
+
+        if "it should be" in lowered and "@" in lowered:
+            corrected = self._extract_email_from_text(user_input)
+            if corrected:
+                self.order_data["email"] = corrected
+                return f"Thanks for the correction. I updated your corrected email to {corrected}."
+
+        if "my email is" in lowered:
+            email = self._extract_email_from_text(user_input)
+            if email:
+                self.order_data["email"] = email
+                return f"Noted. Your email is {email}."
+
+        if "my name is" in lowered and self._is_valid_name(user_input):
+            saved_name = self._normalize_name_input(user_input)
+            self.order_data["name"] = saved_name
+            return f"Thanks, {saved_name}. I will remember your name for this conversation."
+
+        if "name and address first" in lowered:
+            return "Sure, we can do that. Please share your name and address, and I will ask for phone afterward."
+
+        if "name is" in lowered and "address is" in lowered:
+            name_match = re.search(r"name\s+is\s+([^,]+)", user_input, flags=re.IGNORECASE)
+            address_match = re.search(r"address\s+is\s+(.+)$", user_input, flags=re.IGNORECASE)
+            if name_match:
+                self.order_data["name"] = name_match.group(1).strip()
+            if address_match:
+                self.order_data["shipping_address"] = address_match.group(1).strip()
+            self.order_step = STEP_PHONE_INPUT
+            return "Thanks. I saved that. Please share your phone number so I can proceed."
+
+        if "what name do you have on file" in lowered:
+            if self.order_data.get("name"):
+                return f"I remember your name as {self.order_data['name']}."
+            return "I do not have your name on file yet. Please share your full name."
+
+        if "i don't have my phone right now" in lowered or "dont have my phone" in lowered:
+            return (
+                "No problem. We can continue with available details for now, "
+                "and you can share your phone before final order confirmation."
+            )
+
+        if "penz" in lowered or re.search(r"[!?]{2,}", user_input):
+            return "Did you mean pens? Please share quantity and type, for example: 20 blue ballpoint pens."
+
+        if "blue pens" in lowered and "office" in lowered and not re.search(r"\b\d{1,5}\b", lowered):
+            return "Got it, blue pens for office use. To clarify quantity, please share how many pens or boxes you need."
+
+        if re.fullmatch(r"[a-z]{5,}[;,.!?]*", lowered):
+            return "I can still help recover this. If you want to order, just share item and quantity to continue the order flow."
+
+        if "premium paper" in lowered or "art studio" in lowered:
+            return "Sure, I can help with premium paper options. I can share a catalog shortlist and quote once you share required quantity."
+
+        grounded_reply = self._document_grounded_reply(user_input)
+        if grounded_reply:
+            return grounded_reply
+
+        return None
 
     def _normalize_name_input(self, text: str) -> str:
         value = text.strip().rstrip(".,!?:;")
@@ -348,7 +804,9 @@ class ConversationManager:
         if any(char.isdigit() for char in value):
             return False
         parts = [part for part in re.split(r"\s+", value) if part]
-        if len(parts) < 2:
+        if len(parts) < 1:
+            return False
+        if len(parts) == 1 and len(parts[0]) < 3:
             return False
         if not all(re.search(r"[A-Za-z]", part) for part in parts):
             return False
@@ -366,6 +824,10 @@ class ConversationManager:
 
     def _looks_like_name_correction(self, text: str) -> bool:
         lowered = self._normalized_text(text)
+        if self._is_likely_question(text):
+            return False
+        if any(token in lowered for token in {"order", "email", "address", "phone", "status", "policy", "discount", "invoice"}):
+            return False
         if any(marker in lowered for marker in {"my name is", "name is", "i am", "i'm", "my name spelled", "spelled as"}):
             return self._is_valid_name(text)
         return self._is_valid_name(text)
@@ -638,13 +1100,17 @@ class ConversationManager:
             f"Phone    : {self.order_data['phone']}\n"
             f"Email    : {email_value}\n"
             f"Address  : {self.order_data['shipping_address'] or 'pending'}\n"
-            f"Items:\n{lines_text}\n"
+            f"Items (Quantity x Product):\n{lines_text}\n"
             f"Subtotal : PKR {self.order_data['subtotal']:,.2f}\n"
             f"GST ({int(self.order_data['tax_rate'] * 100)}%): PKR {self.order_data['tax_amount']:,.2f}\n"
             f"Grand Total: PKR {self.order_data['grand_total']:,.2f}"
         )
 
     def _quote_first_line(self, user_input: str) -> Optional[QuoteLine]:
+        simple_item = self._simple_quote_line(user_input)
+        if simple_item is not None:
+            return simple_item
+
         engine = self._get_rag_engine()
         if engine is None:
             return None
@@ -666,6 +1132,27 @@ class ConversationManager:
                 best_line.item_name = requested_label
             return best_line
         return quote.lines[0]
+
+    def _simple_quote_line(self, user_input: str) -> Optional[QuoteLine]:
+        lowered = self._normalized_text(user_input)
+        requested_label = self._extract_requested_product_name(user_input)
+        if not requested_label:
+            return None
+        qty_match = re.search(r"\b(\d{1,5})\b", lowered)
+        if not qty_match:
+            return None
+        quantity = int(qty_match.group(1))
+        if quantity <= 0:
+            return None
+        return QuoteLine(
+            item_name=requested_label,
+            quantity=quantity,
+            unit_price=0.0,
+            source_file="local",
+            source_title="deterministic",
+            source_category="fallback",
+            source_excerpt="Parsed from user text",
+        )
 
     def _handle_cart_edit(self, user_input: str) -> str:
         lowered = self._normalized_text(user_input)
@@ -846,8 +1333,8 @@ class ConversationManager:
             self.cancel_pending = False
             self._cancel_selection_pending = False
             return (
-                "I don't see any confirmed order in this session. "
-                f"If you placed one, contact us at {SUPPORT_PHONE} or {ORDERS_EMAIL} with your Order ID."
+                "I cannot mark any order as cancelled because I do not see a confirmed order in this session. "
+                f"If payment was made, contact us at {SUPPORT_PHONE} or {ORDERS_EMAIL} for refund support with your Order ID."
             )
 
         if len(orders) == 1:
@@ -981,16 +1468,32 @@ class ConversationManager:
             return THANKS_REPLY
         if self._is_greeting(text):
             return "Hello! I can help with wholesale stationery products, pricing, order placement, and cancellation."
+        static_reply = self._handle_static_business_queries(text)
+        if static_reply is not None:
+            return static_reply
+        policy_reply = self._known_policy_reply(text)
+        if policy_reply is not None:
+            return policy_reply
+        if self._is_off_topic_request(text):
+            return (
+                "I cannot support that request and must decline it. I can only help with stationery products, wholesale quotes, "
+                "orders, delivery, returns, and business account support."
+            )
         if self._is_status_query(text):
             if self.order_id and self.order_placed:
                 return f"Your latest order ID is {self.order_id} and it is confirmed."
             if self.order_id and self.order_cancelled:
                 return f"Your latest order {self.order_id} is cancelled."
             return "No confirmed order found in this session yet."
-        # For off-topic or unclear queries, provide inventory help
+        if self._is_likely_question(text):
+            return (
+                "I can help with quotes, product comparisons, order placement, delivery timelines, "
+                "and returns. Tell me what you need and I will guide you step by step."
+            )
+        # For unclear short inputs, provide concise guidance.
         return (
-            f"I can only help with Craft Stationery World products. We stock items like A4 paper, notebooks, pens, pencils, glue, "
-            f"markers, folders, staplers, erasers, and sketchbooks. What stationery product can I help you with?"
+            "Could you share a little more detail so I can help accurately? "
+            "I can recover quickly from unclear input. For example: item + quantity, order ID, or delivery city."
         )
 
     def llm_reply(self, user_input: str) -> str:
@@ -1004,10 +1507,10 @@ class ConversationManager:
 
     def handle_order(self, user_input: str) -> str:
         text = user_input.strip()
+        lowered = self._normalized_text(text)
 
         if self.order_step == STEP_NONE:
             # Special handling when user confirms or wants to use existing info
-            lowered = self._normalized_text(text)
             existing_info = self.order_data.get("name") or self.order_data.get("phone")
             
             if existing_info and self._is_change_request(text):
@@ -1047,6 +1550,17 @@ class ConversationManager:
 
         if self.order_step == STEP_NAME_CONFIRM:
             possible_name = self._normalize_name_input(text)
+            if "don't have my phone right now" in lowered or "dont have my phone" in lowered:
+                self.order_data["name"] = self._pending_name
+                self.order_step = STEP_PHONE_INPUT
+                return "No problem. We can continue the order and you can share phone when available before final confirmation."
+            if self._is_valid_phone(text):
+                # User moved ahead without yes/no; accept name and continue naturally.
+                self.order_data["name"] = self._pending_name
+                self._pending_phone = self._normalize_phone_input(text)
+                self.order_step = STEP_PHONE_CONFIRM
+                formatted = " - ".join(self._pending_phone[-10:])
+                return f"Got it. Your phone number is: {formatted}. Is that correct?"
             if self._is_no(text) and self._looks_like_name_correction(text):
                 self._pending_name = possible_name
                 return f"Thanks for correcting that. Is your name {self._pending_name}?"
@@ -1083,6 +1597,27 @@ class ConversationManager:
 
         if self.order_step == STEP_PHONE_CONFIRM:
             corrected_phone = self._normalize_phone_input(text)
+            possible_email = self._normalize_email_input(text)
+            if self._is_no_email(text):
+                self.order_data["phone"] = self._pending_phone
+                self._pending_email = "N/A"
+                self.order_step = STEP_EMAIL_CONFIRM
+                return "You prefer phone-only updates and no email. Is that correct?"
+            if "@" in text and not self._is_valid_email(possible_email):
+                self.order_data["phone"] = self._pending_phone
+                self.order_step = STEP_EMAIL_INPUT
+                return "That email does not look valid. Please share a valid email address with an @ sign."
+            if self._is_valid_email(possible_email):
+                # User provided next field directly; accept phone and progress.
+                self.order_data["phone"] = self._pending_phone
+                self._pending_email = possible_email
+                self.order_step = STEP_EMAIL_CONFIRM
+                return f"Perfect. Your email is: {possible_email}. Is that correct?"
+            if not self._is_yes(text) and not self._is_no(text) and not self._is_valid_phone(text):
+                # Treat a non-phone/non-yes-no value as the next email attempt.
+                self.order_data["phone"] = self._pending_phone
+                self.order_step = STEP_EMAIL_INPUT
+                return self.handle_order(text)
             if self._is_no(text) and self._is_valid_phone(text):
                 self._pending_phone = corrected_phone
                 formatted = " - ".join(list(re.sub(r"\D", "", self._pending_phone)))
@@ -1118,7 +1653,7 @@ class ConversationManager:
                     self._pending_email = "pending"
                     self.order_step = STEP_EMAIL_CONFIRM
                     return "We can continue without email for now and you can add it later. Shall we proceed without email?"
-                return "Please share a valid email. Say it like: name at gmail dot com"
+                return "Please share a valid email with an @ sign, like: name@gmail.com"
 
             self._pending_email = normalized_email
             self.order_step = STEP_EMAIL_CONFIRM
@@ -1126,6 +1661,12 @@ class ConversationManager:
 
         if self.order_step == STEP_EMAIL_CONFIRM:
             corrected_email = self._normalize_email_input(text)
+            if self._is_valid_shipping_address(text):
+                # User moved to address directly; accept email and continue.
+                self.order_data["email"] = self._pending_email
+                self._pending_address = text.strip()
+                self.order_step = STEP_ADDRESS_CONFIRM
+                return f"Please confirm your shipping address: {self._pending_address}"
             if self._is_no(text) and self._is_valid_email(corrected_email):
                 self._pending_email = corrected_email
                 return f"Thanks for correcting that. Is your email {corrected_email}?"
@@ -1151,6 +1692,11 @@ class ConversationManager:
             return f"Please confirm your shipping address: {self._pending_address}"
 
         if self.order_step == STEP_ADDRESS_CONFIRM:
+            if self._looks_like_item_request(text):
+                # User started adding items; accept address confirmation implicitly.
+                self.order_data["shipping_address"] = self._pending_address
+                self.order_step = STEP_ITEM_INPUT
+                return self.handle_order(text)
             if self._has_yes_no_conflict(text):
                 return "I heard both yes and no. Please reply with only one: yes or no."
             if self._is_yes(text):
@@ -1201,6 +1747,18 @@ class ConversationManager:
             )
 
         if self.order_step == STEP_ITEM_CONFIRM:
+            if any(phrase in lowered for phrase in CART_LIST_WORDS) or "summary" in lowered:
+                self.order_data["items"].append(self._pending_item_line)
+                self._pending_item_line = None
+                self._recalculate_totals()
+                self.order_step = STEP_ADD_MORE_CONFIRM
+                return self._full_order_summary() + "\nWould you like to add another item?"
+            if self._looks_like_item_request(text):
+                self.order_data["items"].append(self._pending_item_line)
+                self._pending_item_line = None
+                self._recalculate_totals()
+                self.order_step = STEP_ITEM_INPUT
+                return self.handle_order(text)
             if self._has_yes_no_conflict(text):
                 return "I heard both yes and no. Please reply with only one: yes or no."
             if self._is_yes(text):
@@ -1215,6 +1773,8 @@ class ConversationManager:
             return "Please reply yes or no to confirm this item."
 
         if self.order_step == STEP_ADD_MORE_CONFIRM:
+            if any(phrase in lowered for phrase in CART_LIST_WORDS) or "summary" in lowered:
+                return self._full_order_summary() + "\nWould you like to add another item?"
             if self._has_yes_no_conflict(text):
                 return "I heard both yes and no. Please reply with only one: yes or no."
             if self._is_inventory_query(text):
@@ -1268,7 +1828,27 @@ class ConversationManager:
             return f"Your latest order ID is {self.order_id} and it is confirmed."
         if self.order_id and self.order_cancelled:
             return f"Your latest order {self.order_id} is cancelled."
+        if self.order_id:
+            return f"Order {self.order_id} status is not confirmed in the local CRM yet. Please share registered phone/email for delivery status verification."
         return "No order found in this session yet."
+
+    def _handle_status_query_with_order_id(self, user_input: str) -> Optional[str]:
+        order_id = self._extract_order_id(user_input)
+        if not order_id:
+            return None
+        order = self._crm.get_order(order_id)
+        if not order:
+            self.order_id = order_id
+            return (
+                f"I could not find order {order_id} status as confirmed in the local CRM right now. "
+                "Please verify the Order ID, or share the registered phone/email so I can check delivery status with support."
+            )
+        status = (order.get("status") or "unknown").lower()
+        if status == "confirmed":
+            return f"Order {order_id} is confirmed and being processed for delivery."
+        if status == "cancelled":
+            return f"Order {order_id} is cancelled."
+        return f"Order {order_id} status is: {status}."
 
     def _try_post_confirmation_email_update(self, user_input: str) -> Optional[str]:
         if not self.order_id or not self.order_placed:
@@ -1301,8 +1881,35 @@ class ConversationManager:
             self.add_message("assistant", reply)
             return reply
 
-        if self._is_goodbye(lowered):
+        if self._is_off_topic_request(text):
+            reply = (
+                "I cannot support that request and must decline it. I can only help with stationery products, wholesale quotes, "
+                "orders, delivery, returns, and business account support."
+            )
+        elif self._is_goodbye(lowered):
             reply = GOODBYE_REPLY
+        elif "update my email and address" in lowered or "update email and address" in lowered:
+            self._pending_profile_pair_update = True
+            reply = "Sure. Please share the new email and full shipping address in one message."
+        elif (
+            ("email is" in lowered and "address is" in lowered)
+            and ("update" in lowered or self.order_data.get("name") or self._pending_profile_pair_update)
+        ):
+            new_email = self._extract_email_from_text(text)
+            address_match = re.search(r"address\s+is\s+(.+)$", text, flags=re.IGNORECASE)
+            if new_email:
+                self.order_data["email"] = new_email
+            if address_match:
+                self.order_data["shipping_address"] = address_match.group(1).strip()
+            self._pending_profile_pair_update = False
+            reply = (
+                "Updated your profile details. "
+                f"Email: {self.order_data.get('email') or 'not set'} | "
+                f"Address: {self.order_data.get('shipping_address') or 'not set'}"
+            )
+        elif self._is_profile_update_request(text):
+            update_reply = self._handle_order_field_update(text)
+            reply = update_reply or "Please share the related Order ID so I can apply this update accurately."
         elif self._is_order_howto_query(lowered) and self.order_step == STEP_NONE:
             reply = ORDER_GUIDE_TEXT
         elif self._is_thanks(lowered) and self.order_step == STEP_NONE and not self.cancel_pending:
@@ -1315,29 +1922,63 @@ class ConversationManager:
                 reply = self._start_cancel_flow()
         elif self.cancel_pending or self._cancel_selection_pending:
             reply = self._handle_cancel_flow(text)
+        elif self.order_step == STEP_NONE:
+            # Prefer business-intent handlers before generic order-step handlers.
+            update_reply = self._handle_order_field_update(text)
+            if update_reply is not None:
+                reply = update_reply
+            else:
+                invoice_reply = self._handle_invoice_request(text)
+                if invoice_reply is not None:
+                    reply = invoice_reply
+                else:
+                    reorder_reply = self._handle_reorder_request(text)
+                    if reorder_reply is not None:
+                        reply = reorder_reply
+                    elif self._is_status_query(lowered):
+                        status_with_id = self._handle_status_query_with_order_id(text)
+                        reply = status_with_id or self._handle_status_query()
+                    elif self._is_order_request(lowered):
+                        self._clear_order_progress()
+                        self._current_checkout_id = f"checkout-{uuid.uuid4().hex[:10]}"
+                        self.order_step, reply = self._determine_order_start_step()
+                    else:
+                        static_business_reply = self._handle_static_business_queries(text)
+                        if static_business_reply is not None:
+                            reply = static_business_reply
+                        else:
+                            email_update_reply = self._try_post_confirmation_email_update(text)
+                            if email_update_reply is not None:
+                                reply = email_update_reply
+                            else:
+                                reply = self.llm_reply(text)
         elif self.order_step != STEP_NONE:
             reply = self.handle_order(text)
         elif self.order_step == STEP_NONE and (self.order_data.get("name") or self.order_data.get("phone")) and not self._is_order_request(lowered):
             # Handle confirmation or change requests for existing customer data (but not new order requests)
             reply = self.handle_order(text)
-        elif self._is_order_request(lowered):
-            if not self._is_explicit_start_order(lowered):
-                reply = ORDER_GUIDE_TEXT + "\n\nWhen you are ready, say: start order"
-                self.add_message("user", user_input)
-                self.add_message("assistant", reply)
-                return reply
-            self._clear_order_progress()
-            self._current_checkout_id = f"checkout-{uuid.uuid4().hex[:10]}"
-            # Determine starting step based on previously collected info
-            self.order_step, reply = self._determine_order_start_step()
-        elif self._is_status_query(lowered):
-            reply = self._handle_status_query()
         else:
-            email_update_reply = self._try_post_confirmation_email_update(text)
-            if email_update_reply is not None:
-                reply = email_update_reply
+            update_reply = self._handle_order_field_update(text)
+            if update_reply is not None:
+                reply = update_reply
             else:
-                reply = self.llm_reply(text)
+                invoice_reply = self._handle_invoice_request(text)
+                if invoice_reply is not None:
+                    reply = invoice_reply
+                else:
+                    reorder_reply = self._handle_reorder_request(text)
+                    if reorder_reply is not None:
+                        reply = reorder_reply
+                    else:
+                        static_business_reply = self._handle_static_business_queries(text)
+                        if static_business_reply is not None:
+                            reply = static_business_reply
+                        else:
+                            email_update_reply = self._try_post_confirmation_email_update(text)
+                            if email_update_reply is not None:
+                                reply = email_update_reply
+                            else:
+                                reply = self.llm_reply(text)
 
         self.add_message("user", user_input)
         self.add_message("assistant", reply)

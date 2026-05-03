@@ -1,5 +1,7 @@
 # ArtCraft Chatbot - Full Project Report
 
+This README now includes a detailed architecture diagram, setup instructions, model choices, performance benchmarks, and known limitations.
+
 ## 1. Project Overview
 
 ArtCraft Chatbot is a multi-phase NLP project that evolved into a practical assistant for Craft Stationery World. The system supports text and voice interaction, business-grounded responses, wholesale ordering workflows, persistent conversation state, and retrieval-augmented answering from local documents.
@@ -76,6 +78,32 @@ Folder: `phase7_RAG_Tools`
 
 ## 4. Current System Architecture
 
+### 4.1 Detailed Architecture Diagram (Mermaid)
+
+```mermaid
+flowchart TD
+  U[User<br/>Text or Voice] --> F[Frontend<br/>phase5_Frontend/index.html]
+  F -->|WebSocket /ws/chat| B[FastAPI Backend<br/>phase4_Backend/main.py]
+  F -->|WebSocket /ws/voice| B
+
+  B --> CM[Conversation Manager<br/>phase3_Conversation_Manager/conversation_manager.py]
+  CM --> OF[Order Flow + Validation]
+  CM --> CRM[CRM State + SQLite]
+  CM --> EMAIL[Email Outbox Artifacts]
+  CM --> LLM[Ollama LLM Path]
+  CM --> RAGCTX[Optional RAG Context Injection]
+
+  B --> RAG[RAG Engine<br/>phase7_RAG_Tools/vector_rag.py]
+  RAG --> VDB[Chroma Vector DB<br/>persistent local store]
+  RAG --> DOCS[Local Docs<br/>phase7_RAG_Tools/Docs]
+
+  B --> VOICE[Voice Pipeline<br/>phase6_Voice_Implementation]
+  VOICE --> ASR[ASR Transcription]
+  VOICE --> TTS[TTS Synthesis]
+```
+
+### 4.2 Runtime Flow (Text Diagram)
+
 ```text
 User (Web Text/Voice)
    |
@@ -132,6 +160,29 @@ FastAPI Backend (phase4_Backend/main.py)
 ### 5.6 Streaming UX
 - Text responses stream in token chunks over WebSocket.
 - Voice responses stream text events and sentence/audio progression.
+
+## 5.7 Model Choices and Performance Benchmarks
+
+### Selected Model (Phase 2 Baseline)
+- Model: `llama3.2:3b` (LLaMA 3.2 3B, quantized)
+- Runtime: Ollama (local)
+- Hardware mode: CPU-only baseline
+
+### Why this model was selected
+- Small footprint suitable for local execution.
+- Good instruction-following for business chat behavior.
+- Acceptable latency for interactive chat during coursework constraints.
+- Open and locally runnable without paid API dependence.
+
+### Baseline latency benchmark (Phase 2)
+
+| Test Prompt | Response Time |
+|------|--------------|
+| What brushes do I need for watercolor painting? | 3.09 seconds |
+| What brushes do I need for acrylic painting? | 3.98 seconds |
+| What paper do I need for making hand made paper houses? | 4.85 seconds |
+
+These baseline results informed later architecture choices such as streaming responses and optional RAG context gating.
 
 ## 6. Backend Interfaces
 

@@ -321,6 +321,10 @@
             <span id="datetimeValue">Loading...</span>
         </div>
         <div class="tool-chip">
+            <span class="tool-label">Calendar (Today)</span>
+            <span id="calendarValue">Loading...</span>
+        </div>
+        <div class="tool-chip">
             <span class="tool-label">Weather</span>
             <span id="weatherValue">Loading...</span>
         </div>
@@ -415,6 +419,7 @@
 
     let ws = null;
     let voiceWs = null;
+    const LOCAL_SESSION_KEY = "artcraft_session_id";
     let currentBotMessage = null;
     let currentVoiceMessage = null;
     let reconnectTimer = null;
@@ -467,6 +472,23 @@
             weatherEl.textContent = "Unavailable";
             console.warn("Failed to fetch context tools:", error);
         }
+
+        // Fetch calendar events for today (optional external API)
+        try {
+            const resp = await fetch(`${httpBaseUrl}/api/calendar/today`);
+            if (resp.ok) {
+                const cal = await resp.json();
+                const calEl = document.getElementById("calendarValue");
+                if (cal.events && cal.events.length) {
+                    calEl.textContent = cal.events.map(e => e.name).join("; ");
+                } else {
+                    calEl.textContent = cal.date || "No events";
+                }
+            }
+        } catch (e) {
+            const calEl = document.getElementById("calendarValue");
+            calEl.textContent = "Unavailable";
+        }
     }
 
     document.getElementById("weatherCity").addEventListener("change", function() {
@@ -478,6 +500,17 @@
 
         ws.onopen = function() {
             updateStatus("Connected to ArtCraft server", true);
+            try {
+                const stored = localStorage.getItem(LOCAL_SESSION_KEY);
+                if (stored) {
+                    ws.send(JSON.stringify({ session_id: stored }));
+                } else {
+                    // send a lightweight init to receive session id
+                    ws.send(JSON.stringify({}));
+                }
+            } catch (e) {
+                console.warn('Could not send session init', e);
+            }
         };
 
         ws.onclose = function() {
@@ -491,6 +524,17 @@
 
         ws.onmessage = function(event) {
             const data = JSON.parse(event.data);
+
+            if (data.type === "session_init") {
+                try {
+                    if (data.session_id) {
+                        localStorage.setItem(LOCAL_SESSION_KEY, data.session_id);
+                    }
+                } catch (e) {
+                    console.warn('Failed to persist session id', e);
+                }
+                return;
+            }
 
             if (data.type === "start") {
                 removeTypingIndicator();
@@ -518,6 +562,19 @@
     function connectVoiceSocket() {
         voiceWs = new WebSocket(`${socketBaseUrl}/ws/voice`);
         voiceWs.binaryType = "blob";
+
+        voiceWs.onopen = function() {
+            try {
+                const stored = localStorage.getItem(LOCAL_SESSION_KEY);
+                if (stored) {
+                    voiceWs.send(JSON.stringify({ session_id: stored }));
+                } else {
+                    voiceWs.send(JSON.stringify({}));
+                }
+            } catch (e) {
+                console.warn('Could not send voice session init', e);
+            }
+        };
 
         voiceWs.onclose = function() {
             if (!reconnectTimer) {
@@ -832,6 +889,12 @@
         speechQueue = [];
         if ("speechSynthesis" in window) {
             window.speechSynthesis.cancel();
+        }
+
+        try {
+            localStorage.removeItem(LOCAL_SESSION_KEY);
+        } catch (e) {
+            console.warn('Could not clear stored session id', e);
         }
 
         if (ws && ws.readyState === WebSocket.OPEN) {

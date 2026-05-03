@@ -1,3 +1,8 @@
+.chromadb/
+phase8_RAG/.chromadb/
+phase8_RAG/.test_chroma_index/
+phase8_RAG/.test_chroma_index_retrieve/
+phase8_RAG/.test_chroma_index_answer/
 phase6/kokoro-v0_19.onnx
 phase6/voices-v1.0.bin
 phase6/voices.bin
@@ -12,3 +17,13 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
+.pytest_cache/
+.pytest_tmp/
+phase8_Evals/tmp_pytest/
+phase8_Evals/results/
+phase3_Conversation_Manager/crm/*.sqlite3
+phase3_Conversation_Manager/outbox/
+*.onnx
+*.bin
+*.wav
+*.exe

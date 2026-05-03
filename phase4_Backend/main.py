@@ -33,6 +33,10 @@ from conversation_manager import ConversationManager
 from asr import DEVICE as ASR_DEVICE, get_asr_status, preload_asr, transcribe_file
 from tts import text_to_speech_stream
 from context_tools import get_datetime_weather_snapshot
+from integrations.calc_client import evaluate as calc_evaluate
+from integrations.calendar_client import get_today_events as get_calendar_today
+from integrations.email_client import send_email as send_email_via_integration
+from integrations.db_helper import save_events as db_save_events
 
 
 asr_warmup_task = None
@@ -111,6 +115,38 @@ def app_ui():
 @app.get("/tools/context")
 def tools_context(city: str | None = None):
     return get_datetime_weather_snapshot(city=city)
+
+
+@app.get("/api/calc")
+def api_calc(expr: str | None = None):
+    if not expr:
+        return {"ok": False, "error": "missing expr parameter"}
+    result = calc_evaluate(expr)
+    return result
+
+
+@app.get("/api/calendar/today")
+def api_calendar_today():
+    payload = get_calendar_today()
+    # Attempt to persist into DB if events present
+    try:
+        if payload.get("events"):
+            db_save_events(payload.get("date"), payload.get("events"))
+    except Exception:
+        pass
+    return payload
+
+
+@app.post("/api/email/send")
+def api_email_send(payload: dict):
+    subject = payload.get("subject", "No subject")
+    body = payload.get("body", "")
+    recipient = payload.get("recipient")
+    from_addr = payload.get("from")
+    if not recipient:
+        return {"ok": False, "error": "recipient required"}
+    result = send_email_via_integration(subject, body, recipient, from_addr)
+    return result
 
 
 @app.post("/session/new")
@@ -219,8 +255,17 @@ async def websocket_voice(websocket: WebSocket):
     session_id = None
 
     try:
-        # Receive first message with session_id
-        init_data = await websocket.receive_bytes()
+        # First frame can be either init payload or first audio packet.
+        first_frame = await websocket.receive()
+        pending_audio_bytes = None
+
+        if first_frame.get("bytes") is not None:
+            init_data = first_frame["bytes"]
+        elif first_frame.get("text") is not None:
+            init_data = first_frame["text"].encode("utf-8")
+        else:
+            init_data = b""
+
         try:
             # Try to parse as JSON for session_id
             init_json = json.loads(init_data.decode('utf-8'))
@@ -232,12 +277,18 @@ async def websocket_voice(websocket: WebSocket):
                 "message": "Voice session initialized"
             }))
         except (json.JSONDecodeError, UnicodeDecodeError):
-            # If not JSON, treat as first audio chunk
+            # If not JSON, use it as the first audio chunk.
             session_id = f"voice-{uuid.uuid4().hex[:10]}"
             manager = get_session_manager(session_id)
+            pending_audio_bytes = init_data
 
         while True:
-            audio_bytes = await websocket.receive_bytes()
+            if pending_audio_bytes is not None:
+                audio_bytes = pending_audio_bytes
+                pending_audio_bytes = None
+            else:
+                audio_bytes = await websocket.receive_bytes()
+
             await send_voice_status(websocket, "Preparing voice engine...")
 
             with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as temp_file:
